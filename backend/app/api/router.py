@@ -9,6 +9,7 @@ from app.core.errors import ApiError
 from app.core.security import csrf_token, hasher, now, password_valid
 from app.models import KnowledgeBase, User
 from app.schemas import (
+    Input,
     KBCreate,
     KBPatch,
     LoginInput,
@@ -19,6 +20,7 @@ from app.schemas import (
     UserPatch,
 )
 from app.services import auth, management
+from app.services.memory import delete_preferences, get_preferences, update_preferences
 
 router = APIRouter(prefix="/api/v1")
 
@@ -80,6 +82,48 @@ async def me(
     db: AsyncSession = Depends(get_db),
 ):
     return ok(request, await auth.me(db, context.user))
+
+
+class PreferencePatch(Input):
+    default_city: str | None = None
+    response_style: str | None = None
+    extra: dict | None = None
+
+
+@router.get("/me/preferences")
+async def get_my_preferences(
+    request: Request,
+    context: auth.AuthContext = Depends(auth.ready_context),
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(request, await get_preferences(db, context.user.id))
+
+
+@router.patch("/me/preferences")
+async def patch_my_preferences(
+    body: PreferencePatch,
+    request: Request,
+    context: auth.AuthContext = Depends(auth.ready_context),
+    db: AsyncSession = Depends(get_db),
+):
+    fields = body.model_fields_set
+    data = await update_preferences(
+        db,
+        context.user.id,
+        default_city=body.default_city,
+        response_style=body.response_style,
+        extra=body.extra,
+        clear_default_city=("default_city" in fields and body.default_city is None),
+    )
+    return ok(request, data)
+
+
+@router.delete("/me/preferences", status_code=204)
+async def delete_my_preferences(
+    context: auth.AuthContext = Depends(auth.ready_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await delete_preferences(db, context.user.id)
 
 
 @router.post("/auth/password", status_code=204)

@@ -41,6 +41,7 @@ async def generate(execution):
     route_started = time.perf_counter()
     slots = {
         "trip_context": execution.trip,
+        "expense_context": execution.expense,
         "budget_confirmed": execution.budget_confirmed,
         "employee_grade": execution.profile.get("grade"),
     }
@@ -101,24 +102,29 @@ async def generate(execution):
         ),
         system_prompt=system_prompt,
     )
-    inputs = history
-    for correction in range(2):
-        result = await graph.ainvoke({"messages": inputs}, config={"recursion_limit": 60})
-        answer = result.get("structured_response")
-        if not isinstance(answer, Answer):
-            raise StopRun("INVALID_MODEL_OUTPUT")
-        try:
-            answer = canonicalize(execution, answer)
-            break
-        except ApiError as exc:
-            if correction or exc.code not in {"INVALID_CITATION", "MISSING_CITATION"}:
-                raise
-            inputs = [
-                *history,
-                HumanMessage(
-                    content="请纠正上次来源选择：citations必须选择当前证据中的E编号，quote留空；已有原文足够则直接提交Answer，不重复检索。没有依据则明确说明不足。"
-                ),
-            ]
+    async def _invoke_and_canonicalize(turn_inputs):
+        current_inputs = turn_inputs
+        for correction in range(2):
+            result = await graph.ainvoke(
+                {"messages": current_inputs}, config={"recursion_limit": 60}
+            )
+            candidate = result.get("structured_response")
+            if not isinstance(candidate, Answer):
+                raise StopRun("INVALID_MODEL_OUTPUT")
+            try:
+                return canonicalize(execution, candidate)
+            except ApiError as exc:
+                if correction or exc.code not in {"INVALID_CITATION", "MISSING_CITATION"}:
+                    raise
+                current_inputs = [
+                    *turn_inputs,
+                    HumanMessage(
+                        content="请纠正上次来源选择：citations必须选择当前证据中的E编号，quote留空；已有原文足够则直接提交Answer，不重复检索。没有依据则明确说明不足。"
+                    ),
+                ]
+        raise StopRun("INVALID_MODEL_OUTPUT")
+
+    answer = await _invoke_and_canonicalize(history)
     await execution.guard(label="核验回答与引用")
     if answer.basis == "system_info":
         raise StopRun("INVALID_MODEL_OUTPUT")
@@ -132,13 +138,43 @@ async def generate(execution):
         review = await review_answer(execution, answer, history)
         execution.evidence_review = review.model_dump()
         if not (review.relevant and review.supported):
-            return Answer(
-                status="insufficient_evidence",
-                basis="unavailable",
-                answer="当前证据不足以回答本轮问题。",
-                citations=[],
-                missing_fields=[],
+            remaining_models = execution.limits.get("model", 10) - execution.model_attempts
+            remaining_seconds = (
+                (execution.deadline_at - now()).total_seconds()
+                if execution.deadline_at is not None
+                else 0
             )
+            if remaining_models >= 2 and remaining_seconds > 15:
+                feedback = (
+                    "证据核验未通过（原因：irrelevant）。当前引用与问题不够直接相关，请更换具体关键词补查直接规定该事项的条款；若仍无直接依据，请返回insufficient_evidence。"
+                    if review.reason == "irrelevant"
+                    else "证据核验未通过（原因：unsupported）。候选回答包含原文未充分支持的结论，请仅保留所附原文明确支持的结论或补充缺失条款引用；若仍不足，请返回insufficient_evidence。"
+                )
+                answer = await _invoke_and_canonicalize([*history, HumanMessage(content=feedback)])
+                await execution.guard(label="复核修正后的回答与引用")
+                if answer.basis == "system_info":
+                    raise StopRun("INVALID_MODEL_OUTPUT")
+                if (
+                    answer.status == "answered"
+                    and answer.basis == "documents"
+                    and execution.proposal is None
+                    and execution.expense_proposal is None
+                    and execution.estimate is None
+                ):
+                    review = await review_answer(execution, answer, history)
+                    execution.evidence_review = review.model_dump()
+            if (
+                answer.status == "answered"
+                and answer.basis == "documents"
+                and not (review.relevant and review.supported)
+            ):
+                return Answer(
+                    status="insufficient_evidence",
+                    basis="unavailable",
+                    answer="当前证据不足以回答本轮问题。",
+                    citations=[],
+                    missing_fields=[],
+                )
     return answer
 
 

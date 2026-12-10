@@ -1,13 +1,11 @@
 """Per-run execution state, authorization guards, retrieval cache, and history loader."""
 
-import json
 import logging
 import re
 import time
 import uuid
 from contextlib import suppress
 
-from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import func, select
 
 from app.core.errors import ApiError
@@ -25,6 +23,7 @@ from app.models import (
 )
 from app.services import conversations, documents
 from app.services.auth import AuthContext, profile_out
+from app.services.memory import load_memory_context, load_short_term_history
 
 
 class StopRun(Exception):
@@ -37,8 +36,13 @@ class Execution:
         self.app, self.run_id = app, run_id
         self.seen = {}
         self.actor_id = None
+        self.conversation_id = None
+        self.deadline_at = None
         self.profile = {}
         self.trip = {}
+        self.expense = {}
+        self.memory_summary = None
+        self.user_preferences = {}
         self.kb_ids = []
         self.proposal = None
         self.estimate = None
@@ -128,6 +132,14 @@ class Execution:
                 profile_out(profile),
                 conv.trip_context,
             )
+            self.conversation_id = conv.id
+            self.deadline_at = run.deadline_at
+            self.expense = conv.expense_context or {}
+            memory_ctx = await load_memory_context(
+                db, self.app.state.settings, user, self.kb_ids, conv, run
+            )
+            self.memory_summary = memory_ctx["summary"]
+            self.user_preferences = memory_ctx["preferences"]
             self.context_revision = run.context_revision
             self.budget_confirmed = run.config_snapshot.get("budget_confirmed", False)
             self.model_attempts = run.model_attempts
@@ -325,48 +337,9 @@ class Execution:
             run = await db.get(AgentRun, self.run_id)
             user = await db.get(User, run.actor_id)
             question = await db.get(Message, run.request_message_id)
-            rows = list(
-                (
-                    await db.scalars(
-                        select(Message)
-                        .where(
-                            Message.conversation_id == run.conversation_id,
-                            Message.created_at < question.created_at,
-                        )
-                        .order_by(Message.created_at.desc(), Message.id.desc())
-                        .limit(12)
-                    )
-                ).all()
+            return await load_short_term_history(
+                db, self.app.state.settings, user, run, question
             )
-            history, pending = [], None
-            for message in reversed(rows):
-                if message.role == "user":
-                    pending = message
-                elif pending:
-                    visible, _, _ = await conversations.visibility(
-                        db, self.app.state.settings, user, run.conversation_id, message
-                    )
-                    if (
-                        visible
-                        and (message.structured_result or {}).get(
-                            "profile_revision", run.profile_revision
-                        )
-                        == run.profile_revision
-                    ):
-                        history.extend(
-                            [
-                                HumanMessage(content=pending.content),
-                                AIMessage(content=message.content),
-                            ]
-                        )
-                    pending = None
-            while (
-                history
-                and len(json.dumps([m.content for m in history], ensure_ascii=False).encode())
-                > 4500
-            ):
-                history = history[2:]
-            return [*history, HumanMessage(content=question.content)]
 
     async def heartbeat(self):
         async with self.app.state.sessions() as db:

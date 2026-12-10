@@ -5,10 +5,21 @@ from app.core.errors import ApiError
 
 
 def evidence_window(execution):
-    window, size = [], 0
-    for key in execution.evidence_order:
+    # Prioritize highest rerank_score chunks and most recent supplementary hits
+    # while preserving deterministic ordering when rerank_score is absent.
+    indexed = []
+    for pos, key in enumerate(execution.evidence_order):
         item = execution.seen.get(key)
-        if item is None or size + len(item["content"]) > 4000 or len(window) >= 8:
+        if item is None:
+            continue
+        rerank = item.get("rerank_score")
+        has_rerank = isinstance(rerank, (int, float))
+        indexed.append((0 if has_rerank else 1, -float(rerank) if has_rerank else 0.0, pos, key, item))
+    indexed.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+
+    window, size = [], 0
+    for _, _, _, key, item in indexed:
+        if size + len(item["content"]) > 4000 or len(window) >= 8:
             continue
         reference = execution.source_refs.setdefault(key, f"E{len(execution.source_refs) + 1}")
         execution.exposed_sources.add(key)
