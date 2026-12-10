@@ -132,6 +132,7 @@ def main() -> None:
                     for k, v in (summary.get("m6_live", {}).get("tool_accuracy") or {}).items()
                     if k != "issues"
                 },
+                "m6_routing": summary.get("m6_live", {}).get("routing_summary"),
                 "expenses_completion": summary.get("expenses_live", {}).get("completion"),
             },
             ensure_ascii=False,

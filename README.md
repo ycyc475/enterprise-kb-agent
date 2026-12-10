@@ -2,7 +2,7 @@
 
 面向企业内部制度查询与费用参考核算的全栈 AI Agent 系统，围绕**可运行、可评测、可观测、权限可控**的工程目标构建，解决传统 RAG 场景中常见的**无关条款误召回、引用伪造、越权信息泄露与大模型直接算账产生数值幻觉**等核心问题。
 
-> **技术栈**：Python 3.13 · FastAPI · LangChain (`create_agent` + `Middleware` + `ToolStrategy`) · PostgreSQL 17 + `pgvector` + ParadeDB `pg_search` (BM25) · SQLAlchemy (Async) + Alembic · Vue 3 + TypeScript + Element Plus · Docker Compose + Nginx · Pytest (225 项) + Playwright E2E
+> **技术栈**：Python 3.13 · FastAPI · LangChain (`create_agent` + `Middleware` + `ToolStrategy`) · PostgreSQL 17 + `pgvector` + ParadeDB `pg_search` (BM25) · SQLAlchemy (Async) + Alembic · Vue 3 + TypeScript + Element Plus · Docker Compose + Nginx · Pytest (239 项) + Playwright E2E
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TD
 | 综合费用与多条款引用（5 题） | `qwen3.7-flash` | **5/5 (100.0%)** | **5/5 (100.0%)** | 5.480s / 9.036s | ¥0.014413（均值 ¥0.002883/题） |
 | 证据核验器对抗拦截（2 题） | 独立二阶段核验器 | **2/2 (100.0%)** | 100.0%（`EvidenceReview`） | — | 已纳入隔离账本 |
 | 模型选型对照（10 题） | `qwen3.7-flash` vs `qwen3.7-plus` | 均 **10/10 (100%)** | — | 3.071s vs 4.280s (P50) | **Flash 降本 87.0%** |
-| 后端全量自动化回归 | 隔离 PG17 + 真实 LangChain 图 + 离线假模型 | **225/225 (100.0%)** | 覆盖路由降级 / BM25 / 记忆失效 / 并发认领 / SSE | 零外网费用 | ¥0.00 |
+| 后端全量自动化回归 | 隔离 PG17 + 真实 LangChain 图 + 离线假模型 | **239/239 (100.0%)** | 覆盖路由降级 / BM25 / 记忆失效 / 并发认领 / SSE | 零外网费用 | ¥0.00 |
 
 > 真实模型评测数据基于 M6 基线；M7 新增能力已由离线回归覆盖，真机复测可通过下方 `--live` 命令执行。
 
@@ -152,7 +152,7 @@ docker compose --env-file .env -f infra/compose.yaml up -d --build --wait db
 cd backend && uv run python -m app.cli prepare-db && uv run python -m app.cli migrate
 ```
 
-### 代码检查与零费用自动化回归（225 项）
+### 代码检查与零费用自动化回归（239 项）
 
 ```bash
 # 后端代码规范检查
@@ -200,7 +200,7 @@ python scripts/eval_report.py
 │   │   │   └── ...                # 文档解析、证据核验、确定性费用计算等
 │   │   └── models.py              # SQLAlchemy ORM 模型
 │   ├── migrations/versions/       # Alembic 迁移（0001_m1 ~ 0008_m7_upgrade）
-│   └── tests/                     # 225 项后端自动化测试与显式真实评测套件
+│   └── tests/                     # 239 项后端自动化测试与显式真实评测套件
 ├── frontend/
 │   ├── Dockerfile                 # Node 构建 + Nginx 多阶段镜像
 │   ├── nginx.conf                 # /api 反向代理与 SPA 路由配置

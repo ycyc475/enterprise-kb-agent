@@ -136,3 +136,28 @@ def test_routed_system_question_trace_has_zero_retrieval_and_zero_model_calls(se
     assert trace["attempts"] == {"search": 0, "model": 0, "tool": 0}
     assert trace["stage_counts"] == {"routing": 1}
     assert trace["token_usage"]["requests"] == 0
+
+
+def test_admin_metrics_summary_aggregates_runs_and_blocks_non_admin(setup_chat):
+    client, _, _, admin, alice, conv, _ = setup_chat
+    # Regular employee must receive 403.
+    denied = client.get(API + "/admin/metrics/summary?days=7", headers=alice)
+    assert denied.status_code == 403
+
+    r1, _ = submit(client, alice, conv, content="你好")
+    execute(client, r1)
+    r2, _ = submit(client, alice, conv, content="北京住宿标准是什么？")
+    execute(client, r2)
+
+    resp = client.get(API + "/admin/metrics/summary?days=7", headers=admin)
+    assert resp.status_code == 200
+    summary = resp.json()["data"]
+    assert summary["window_days"] == 7
+    assert summary["total_runs"] >= 2
+    assert summary["routing"]["by_source"].get("l1_rule", 0) >= 1
+    assert summary["routing"]["by_source"].get("fallback", 0) >= 1
+    assert summary["evidence_review"]["total"] >= 1
+    assert summary["evidence_review"]["pass_rate_pct"] == 100.0
+    assert summary["latency_ms"]["count"] >= 2
+    assert summary["usage"]["input_tokens"] > 0
+

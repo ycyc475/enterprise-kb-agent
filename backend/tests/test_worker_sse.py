@@ -76,3 +76,147 @@ def test_sse_events_stream_emits_stages_and_completed_with_resume(setup_chat):
         resumed_body = "".join(resumed.iter_text())
     assert "event: stage" not in resumed_body
     assert "event: completed" in resumed_body
+
+
+def test_chat_worker_releases_semaphore_and_recovers_after_claim_error(setup_chat, monkeypatch):
+    import importlib
+
+    worker_mod = importlib.import_module("app.services.worker.chat_worker")
+
+    client, _, _, _, _, _, _ = setup_chat
+    attempts = {"count": 0}
+    executed = []
+    done = asyncio.Event()
+    fake_run_id = uuid.uuid4()
+
+    async def flaky_claim(sessions, worker_id):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient db blip")
+        if attempts["count"] == 2:
+            return fake_run_id
+        return None
+
+    async def fake_execute_run(app, run_id, *, already_claimed=False):
+        executed.append((run_id, already_claimed))
+        done.set()
+
+    async def noop_listen(settings, wakeup):
+        await asyncio.sleep(60)
+
+    async def noop_reap(sessions, **kwargs):
+        return 0
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(seconds):
+        await real_sleep(0.01)
+
+    monkeypatch.setattr(worker_mod, "claim_next_run", flaky_claim)
+    monkeypatch.setattr(worker_mod, "_listen_wakeups", noop_listen)
+    monkeypatch.setattr(worker_mod, "reap_stale_runs", noop_reap)
+    monkeypatch.setattr("app.services.agent.orchestrator.execute_run", fake_execute_run)
+    monkeypatch.setattr(worker_mod.asyncio, "sleep", fast_sleep)
+
+    async def exercise():
+        client.app.state.settings.max_concurrent_runs = 1
+        task = asyncio.create_task(worker_mod.chat_worker(client.app))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        assert executed == [(fake_run_id, True)]
+        assert attempts["count"] >= 2
+
+    client.portal.call(exercise)
+
+
+def test_reap_stale_runs_writes_failed_message_and_finish_event(setup_chat):
+    from sqlalchemy import select
+
+    from app.models import Message, RunEvent
+
+    client, _, _, _, alice, conv, _ = setup_chat
+    run, _ = submit(client, alice, conv, content="僵尸任务测试")
+    run_id = uuid.UUID(run["id"])
+
+    async def exercise():
+        async with client.app.state.sessions() as db:
+            row = await db.get(AgentRun, run_id)
+            row.status = "running"
+            row.heartbeat_at = now() - timedelta(seconds=120)
+            await db.commit()
+
+        reaped = await reap_stale_runs(client.app.state.sessions, stale_seconds=60)
+        assert reaped == 1
+        async with client.app.state.sessions() as db:
+            row = await db.get(AgentRun, run_id)
+            assert row.status == "failed"
+            assert row.stop_reason == "INTERRUPTED"
+            assert row.response_message_id is not None
+            msg = await db.get(Message, row.response_message_id)
+            assert msg is not None and msg.status == "failed"
+            assert "中断" in msg.content
+            events = (
+                await db.scalars(
+                    select(RunEvent).where(
+                        RunEvent.run_id == run_id, RunEvent.event_type == "finished"
+                    )
+                )
+            ).all()
+            assert len(events) == 1
+
+    client.portal.call(exercise)
+
+
+def test_sse_aborts_immediately_when_token_revoked_without_leaking_answer(setup_chat):
+    from sqlalchemy import select
+
+    from app.models import AuthTokenFamily, User
+
+    client, _, _, _, alice, conv, _ = setup_chat
+    run, _ = submit(client, alice, conv, content="北京住宿标准是什么？")
+    execute(client, run)
+
+    # Mark run queued again momentarily? Even simpler: keep run completed, revoke token family
+    # inside a middleware/hook? Wait: ready_context checks before entering stream_events, so
+    # test the mid-stream revocation by keeping run 'running', revoking family on first poll tick.
+    run2, _ = submit(client, alice, conv, content="第二轮鉴权测试")
+    run2_id = uuid.UUID(run2["id"])
+
+    async def revoke_soon():
+        await asyncio.sleep(0.05)
+        async with client.app.state.sessions() as db:
+            user = await db.scalar(select(User).where(User.username == "alice"))
+            families = (
+                await db.scalars(
+                    select(AuthTokenFamily).where(AuthTokenFamily.user_id == user.id)
+                )
+            ).all()
+            for fam in families:
+                fam.revoked_at = now()
+            row = await db.get(AgentRun, run2_id)
+            row.status = "completed"
+            await db.commit()
+
+    # Schedule revocation slightly after SSE stream opens.
+    fut = client.portal.start_task_soon(revoke_soon)
+    try:
+        with client.stream(
+            "GET",
+            f"{API}/runs/{run2['id']}/events/stream",
+            headers=alice,
+        ) as resp:
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+    finally:
+        fut.result()
+    assert "event: error" in body
+    assert "AUTH_REQUIRED" in body
+    assert "event: completed" not in body
+
+

@@ -23,16 +23,22 @@ def evidence_window(execution):
             continue
         reference = execution.source_refs.setdefault(key, f"E{len(execution.source_refs) + 1}")
         execution.exposed_sources.add(key)
-        window.append(
-            {
-                "chunk_id": reference,
-                "title": item["title"],
-                "version_no": item["version_no"],
-                "anchor": item["anchor"],
-                "content": item["content"],
-            }
-        )
+        entry = {
+            "chunk_id": reference,
+            "title": item["title"],
+            "version_no": item["version_no"],
+            "anchor": item["anchor"],
+            "content": item["content"],
+        }
         size += len(item["content"])
+        parent = (item.get("parent_content") or "").strip()
+        if parent and parent != item["content"]:
+            budget = min(600, 4000 - size)
+            if budget >= 80:
+                excerpt = parent[:budget]
+                entry["parent_context"] = excerpt
+                size += len(excerpt)
+        window.append(entry)
     return window
 
 

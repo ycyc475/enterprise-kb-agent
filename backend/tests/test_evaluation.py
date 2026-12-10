@@ -119,6 +119,64 @@ def test_four_dimension_summary_and_markdown_rendering():
     assert "四维评测报告" in md and "90.0%" in md and "propose_trip_context" in md
 
 
+def test_traced_create_kwargs_and_routing_fallback_metrics():
+    received = {}
+
+    def provider_create(model, **kwargs):
+        received["model"] = model
+        received["kwargs"] = kwargs
+        return type("DummyLLM", (), {"callbacks": []})()
+
+    def traced_create(model, **kwargs):
+        value = provider_create(model, **kwargs)
+        value.callbacks = ["trace"]
+        return value
+
+    llm = traced_create("qwen3.7-flash", provider="dashscope", timeout=5, max_tokens=256)
+    assert llm.callbacks == ["trace"]
+    assert received == {
+        "model": "qwen3.7-flash",
+        "kwargs": {"provider": "dashscope", "timeout": 5, "max_tokens": 256},
+    }
+
+    report = {
+        "model": "qwen3.7-flash",
+        "results": [
+            {
+                "id": "QA01",
+                "basic_checks_passed": True,
+                "source_review": {"passed": True},
+                "route_intent": "policy_qa",
+                "route_source": "l2_model",
+                "evidence_review": {"relevant": True, "supported": True, "reason": "supported"},
+                "turns": [],
+                "tool_trace": [{"tool_calls": [{"name": "Answer", "args": {}}]}],
+            },
+            {
+                "id": "QA02",
+                "basic_checks_passed": True,
+                "source_review": {"passed": True},
+                "route_intent": "policy_qa",
+                "route_source": "fallback",
+                "evidence_review": {"relevant": False, "supported": False, "reason": "irrelevant"},
+                "turns": [],
+                "tool_trace": [{"tool_calls": [{"name": "Answer", "args": {}}]}],
+            },
+        ],
+    }
+    summary = summarize_m6_live(report)
+    assert summary["routing_summary"]["total"] == 2
+    assert summary["routing_summary"]["by_source"] == {"l2_model": 1, "fallback": 1}
+    assert summary["routing_summary"]["fallback_count"] == 1
+    assert summary["routing_summary"]["fallback_rate_pct"] == 50.0
+    assert summary["evidence_review_summary"] == {
+        "total": 2,
+        "passed": 1,
+        "pass_rate_pct": 50.0,
+    }
+
+
+
 def test_live_trace_feeds_stage_aggregation(setup_chat):
     client, _, _, _, actor, conv, _ = setup_chat
     traces = []

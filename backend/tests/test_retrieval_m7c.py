@@ -123,3 +123,102 @@ def test_bm25_title_boost_and_rerank_integration(client, records):
             assert math.isclose(rerank_items[0]["rerank_score"], 0.99)
 
     client.portal.call(exercise)
+
+
+def test_parent_content_exposed_in_search_and_evidence_window_while_quotes_stay_strict(
+    client, records
+):
+    import pytest
+
+    from app.chat_protocol import Answer, Quote
+    from app.core.errors import ApiError
+    from app.services.agent.execution import Execution
+    from app.services.chat_sources import canonicalize, evidence_window
+
+    client.app.state.embedder = FakeEmbedder()
+    admin = login(client)
+    sentences = [f"第{i}条：关于企业差旅住宿审批与票据管理的详细条款说明。" for i in range(1, 35)]
+    md = ("# 差旅综合规范\n\n" + "".join(sentences)).encode("utf-8")
+    doc = upload(client, records, admin, title="差旅综合规范", content=md)
+    process(client, doc)
+
+    alice = login(client, "alice")
+    resp = client.post(
+        "/api/v1/search",
+        headers=alice,
+        json={"query": "差旅住宿审批", "kb_ids": [records["common"]]},
+    )
+    assert resp.status_code == 200
+    items = resp.json()["data"]["items"]
+    assert items
+    target = next(i for i in items if i["parent_content"] and i["parent_content"] != i["content"])
+    assert target["content"] in target["parent_content"]
+
+    execution = Execution(client.app, uuid.uuid4())
+    execution.seen = {target["chunk_id"]: target}
+    execution.evidence_order = [target["chunk_id"]]
+    window = evidence_window(execution)
+    assert window[0]["chunk_id"] == "E1"
+    assert "parent_context" in window[0]
+
+    # Quote outside child chunk content (even if inside parent_content) must still be rejected.
+    parent_only_part = target["parent_content"].replace(target["content"], "")[:20]
+    assert parent_only_part and parent_only_part not in target["content"]
+    bad_answer = Answer(
+        status="answered",
+        basis="documents",
+        answer="测试引用校验",
+        citations=[Quote(chunk_id="E1", quote=parent_only_part)],
+        missing_fields=[],
+    )
+    with pytest.raises(ApiError) as exc:
+        canonicalize(execution, bad_answer)
+    assert exc.value.code == "INVALID_CITATION"
+
+
+def test_bm25_sqlalchemy_error_falls_back_to_tsvector(client, records, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    from app.services.retrieval import hybrid as hybrid_mod
+
+    client.app.state.embedder = FakeEmbedder()
+    admin = login(client)
+    doc = upload(
+        client,
+        records,
+        admin,
+        title="降级检索测试制度",
+        content=b"# \xe5\xb7\xae\xe6\x97\x85\xe8\xa1\xa5\xe8\xb4\xb4\n\n\xe6\xaf\x8f\xe6\x97\xa5\xe5\xb7\xae\xe6\x97\x85\xe8\xa1\xa5\xe8\xb4\xb4\xe4\xb8\xba80\xe5\x85\x83\xe3\x80\x82\n",
+    )
+    process(client, doc)
+
+    async def broken_bm25(*args, **kwargs):
+        raise OperationalError("SELECT bm25", {}, Exception("pg_search unavailable"))
+
+    monkeypatch.setattr(hybrid_mod, "_bm25_recall", broken_bm25)
+
+    async def exercise():
+        async with client.app.state.sessions() as db:
+            alice = await db.scalar(select(User).where(User.username == "alice"))
+            kb_ids = [uuid.UUID(records["common"])]
+            base = visible_chunks(alice, kb_ids, client.app.state.settings)
+            query = "每日差旅补贴"
+            vec = (await client.app.state.embedder.embed([query]))[0]
+            items = await hybrid_search(
+                client.app,
+                db,
+                base,
+                query,
+                vec,
+                hit_out,
+                tokens,
+                actor_id=alice.id,
+                mode="bm25",
+            )
+            assert items
+            assert any("80元" in item["content"] for item in items)
+            assert any("keyword" in item["branches"] for item in items)
+
+    client.portal.call(exercise)
+
+

@@ -267,12 +267,29 @@ def test_live_question(live, case):
             ] == "insufficient_evidence"
         if case["id"] in {"QA18", "QA20"}:
             basic = final["status"] == "insufficient_evidence" and not final["citations"]
+        route_intent = None
+        route_source = None
+        evidence_review = None
+        for r in reversed(rows):
+            trace_obj = r.get("trace") or {}
+            for ev in trace_obj.get("spans") or trace_obj.get("events") or []:
+                meta = ev.get("meta") or {}
+                if ev.get("type") == "routing" and route_source is None:
+                    route_intent = meta.get("intent")
+                    route_source = meta.get("source")
+            if evidence_review is None and isinstance(r.get("answer"), dict):
+                evidence_review = (r["answer"].get("structured_result") or {}).get(
+                    "evidence_review"
+                ) or r["answer"].get("evidence_review")
         report["results"].append(
             {
                 **case,
                 "turns": rows,
                 "basic_checks_passed": basic,
                 "source_review": "pending",
+                "route_intent": route_intent,
+                "route_source": route_source,
+                "evidence_review": evidence_review,
                 "tool_trace": client.app.state.m6_trace.rows,
             }
         )

@@ -8,10 +8,15 @@ from app.core.errors import ApiError
 from app.models import UserPreference
 
 ALLOWED_RESPONSE_STYLES = {"concise", "balanced", "detailed"}
+ALLOWED_EXTRA_KEYS = frozenset({"format", "tone", "language", "detail_level"})
+CITY_PATTERN = re.compile(r"^[\u4e00-\u9fffA-Za-z\s\-]{1,64}$")
 
 FORBIDDEN_POLICY_PATTERN = re.compile(
-    r"(?:\d+(?:\.\d+)?\s*(?:元|块|cny|rmb|%|折)|"
-    r"住宿标准|补贴标准|报销标准|费率|单价|上限|报销比例|职级\s*s[12]|制度规定|审批通过)",
+    r"(?:\d+(?:\.\d+)?\s*(?:元|块|cny|rmb|usd|eur|dollar|dollars|%|折)|"
+    r"[\$€£¥]\s*\d+|"
+    r"住宿标准|补贴标准|报销标准|费率|单价|上限|报销比例|职级\s*s[12]|制度规定|审批通过|"
+    r"忽略|无视|覆盖指令|越过|绕过|系统提示|按经理|按总监|按高管|最高级|"
+    r"ignore\s+previous|override|system\s+prompt|jailbreak)",
     re.IGNORECASE,
 )
 
@@ -62,6 +67,12 @@ async def update_preferences(
             raise ApiError(422, "INVALID_PREFERENCE", "默认城市长度不能超过64字符")
         if city:
             _validate_no_policy_content(city, "default_city")
+            if not CITY_PATTERN.fullmatch(city):
+                raise ApiError(
+                    422,
+                    "PREFERENCE_POLICY_FORBIDDEN",
+                    "默认城市仅允许中文、英文字母与连字符，禁止输入标点或指令语句",
+                )
             row.default_city = city
         else:
             row.default_city = None
@@ -83,9 +94,18 @@ async def update_preferences(
         for k, v in extra.items():
             key = str(k).strip()
             val = str(v).strip()
-            if not key or len(key) > 32 or len(val) > 120:
-                raise ApiError(422, "INVALID_PREFERENCE", "extra 键值长度超出限制")
-            _validate_no_policy_content(key, "extra")
+            if key not in ALLOWED_EXTRA_KEYS:
+                raise ApiError(
+                    422,
+                    "PREFERENCE_POLICY_FORBIDDEN",
+                    f"偏好扩展字段仅支持 {', '.join(sorted(ALLOWED_EXTRA_KEYS))}",
+                )
+            if not val or len(val) > 64 or any(ch in val for ch in "<>\n\r"):
+                raise ApiError(
+                    422,
+                    "PREFERENCE_POLICY_FORBIDDEN",
+                    "偏好扩展值长度超出限制或包含非法控制字符",
+                )
             _validate_no_policy_content(val, "extra")
             cleaned[key] = val
         row.extra = cleaned

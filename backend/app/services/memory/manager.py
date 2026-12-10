@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.models import Message
 from app.services import conversations
 from app.services.memory.preferences import get_preferences
-from app.services.memory.summarizer import load_valid_summary
+from app.services.memory.summarizer import load_valid_summary_with_deps
 
 NOISE_STATUSES = frozenset({"failed", "cancelled", "timeout"})
 MAX_SHORT_TERM_TURNS = 6
@@ -66,12 +66,13 @@ async def load_short_term_history(db, settings, user, run, question):
 
 async def load_memory_context(db, settings, user, kb_ids, conv, run) -> dict:
     """Assemble permission-checked rolling summary, unified working slots, and user preferences."""
-    summary = await load_valid_summary(
+    summary, dep_versions = await load_valid_summary_with_deps(
         db, settings, user, kb_ids, conv.id, run.profile_revision
     )
     prefs = await get_preferences(db, user.id)
     return {
         "summary": summary,
+        "summary_dependent_versions": dep_versions,
         "working_slots": {
             "trip_context": conv.trip_context or {},
             "expense_context": conv.expense_context or {},

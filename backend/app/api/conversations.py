@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import uuid
 from datetime import datetime
 
@@ -11,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.router import ok
 from app.chat_protocol import ConversationCreate, ConversationPatch, MessageSubmit, TripPatch
 from app.core.db import get_db
-from app.models import AgentRun, Conversation, Message, RunEvent, User
+from app.core.security import now
+from app.models import AgentRun, AuthTokenFamily, Conversation, Message, RunEvent, User
 from app.services import auth
 from app.services import conversations as service
 from app.services.chat_errors import public_error
@@ -140,6 +142,12 @@ async def submit(
     context=Depends(auth.ready_context),
     db: AsyncSession = Depends(get_db),
 ):
+    settings = request.app.state.settings
+    if settings.rate_limit_enabled:
+        request.app.state.rate_limiter.check(
+            f"chat:{context.user.id}",
+            settings.chat_rate_limit_per_minute,
+        )
     return ok(request, await service.submit(request.app, db, context, conversation_id, body))
 
 
@@ -206,6 +214,8 @@ async def stream_events(
     sessions = request.app.state.sessions
     settings = request.app.state.settings
     user_id = context.user.id
+    family_id = context.family.id
+    auth_version = context.version
 
     def _format_sse(event_name: str, payload: dict, event_id: int | None = None) -> str:
         lines = []
@@ -215,12 +225,49 @@ async def stream_events(
         lines.append(f"data: {json.dumps(payload, ensure_ascii=False)}")
         return "\n".join(lines) + "\n\n"
 
+    async def _auth_still_valid(session: AsyncSession, conv_id: uuid.UUID | None) -> tuple[bool, User | None]:
+        user_row = await session.get(User, user_id)
+        family_row = await session.get(AuthTokenFamily, family_id)
+        if (
+            user_row is None
+            or family_row is None
+            or not user_row.is_active
+            or user_row.auth_version != auth_version
+            or family_row.revoked_at is not None
+            or family_row.expires_at <= now()
+        ):
+            return False, None
+        if conv_id is not None:
+            conv_row = await session.get(Conversation, conv_id)
+            if conv_row is None or conv_row.deleted_at is not None or conv_row.owner_id != user_id:
+                return False, None
+        return True, user_row
+
     async def event_generator():
         seq = start_seq
+        last_emit = time.monotonic()
+        tick = 0
         while True:
             if await request.is_disconnected():
                 break
+            emitted = False
             async with sessions() as session:
+                current_run = await session.get(AgentRun, run_id)
+                if current_run is None:
+                    yield _format_sse("error", {"error": public_error("RUN_STOPPED")})
+                    break
+                if tick % 4 == 0 or current_run.status not in service.ACTIVE:
+                    valid, user_row = await _auth_still_valid(session, current_run.conversation_id)
+                    if not valid:
+                        yield _format_sse(
+                            "error",
+                            {"error": {"code": "AUTH_REQUIRED", "message": "登录状态或会话已失效，请重新登录"}},
+                            event_id=seq,
+                        )
+                        break
+                else:
+                    user_row = None
+
                 rows = (
                     await session.scalars(
                         select(RunEvent)
@@ -231,6 +278,7 @@ async def stream_events(
                 ).all()
                 for row in rows:
                     seq = row.seq
+                    emitted = True
                     yield _format_sse(
                         "stage",
                         {
@@ -243,15 +291,12 @@ async def stream_events(
                         },
                         event_id=row.seq,
                     )
-                current_run = await session.get(AgentRun, run_id)
-                if current_run is None:
-                    yield _format_sse("error", {"error": public_error("RUN_STOPPED")})
-                    break
                 if current_run.status not in service.ACTIVE:
                     msg_data = None
                     if current_run.response_message_id:
                         msg_row = await session.get(Message, current_run.response_message_id)
-                        user_row = await session.get(User, user_id)
+                        if user_row is None:
+                            user_row = await session.get(User, user_id)
                         if msg_row is not None and user_row is not None:
                             msg_data = await service.message_out(
                                 session, settings, user_row, msg_row
@@ -269,6 +314,12 @@ async def stream_events(
                     else:
                         yield _format_sse("completed", payload, event_id=seq)
                     break
+            if emitted:
+                last_emit = time.monotonic()
+            elif time.monotonic() - last_emit >= 15.0:
+                yield ": keepalive\n\n"
+                last_emit = time.monotonic()
+            tick += 1
             await asyncio.sleep(0.25)
 
     return StreamingResponse(

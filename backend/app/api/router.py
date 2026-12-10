@@ -35,6 +35,12 @@ async def login(
 ):
     auth.check_origin(request)
     settings = request.app.state.settings
+    if settings.rate_limit_enabled:
+        client_ip = request.client.host if request.client else "unknown"
+        request.app.state.rate_limiter.check(
+            f"login:{client_ip}:{body.username.strip().lower()}",
+            settings.login_rate_limit_per_minute,
+        )
     user, family, raw = await auth.login(
         db, body.username, body.password.get_secret_value(), settings
     )

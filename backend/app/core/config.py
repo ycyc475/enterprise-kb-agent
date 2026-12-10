@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     rerank_provider: str = "dashscope"
     rerank_model: str = "gte-rerank-v2"
     local_rerank_url: str = "http://host.docker.internal:8081/rerank"
+    embedding_provider: str = "dashscope"
     embedding_model: str = "text-embedding-v4"
     embedding_dimensions: int = 1024
     embedding_revision: str = "v1"
@@ -58,6 +59,9 @@ class Settings(BaseSettings):
     run_heartbeat_seconds: float = Field(default=1.0, ge=0.1, le=10.0)
     memory_summary_enabled: bool = True
     memory_summary_trigger_turns: int = Field(default=6, ge=2, le=50)
+    rate_limit_enabled: bool = True
+    login_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
+    chat_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
     max_file_bytes: int = 10_000_000
     max_pdf_pages: int = 100
     max_extracted_chars: int = 100_000
@@ -77,9 +81,13 @@ class Settings(BaseSettings):
             raise ValueError("当前签名算法只允许HS256")
         if not 1 <= self.access_token_minutes <= 60 or not 1 <= self.refresh_token_days <= 30:
             raise ValueError("令牌有效期超出允许范围")
-        if self.embedding_model != "text-embedding-v4" or self.embedding_dimensions != 1024:
+        if self.embedding_dimensions != 1024:
             raise ValueError(
-                "M2索引固定为text-embedding-v4/1024，更换模型或维度需要显式迁移和重建索引"
+                "数据库向量列固定为1024维，更换维度需要显式迁移和重建索引"
+            )
+        if self.embedding_provider == "dashscope" and self.embedding_model != "text-embedding-v4":
+            raise ValueError(
+                "DashScope索引固定为text-embedding-v4/1024，更换模型需要显式迁移和重建索引"
             )
         if not 0 < self.budget_warning_cny <= self.budget_limit_cny:
             raise ValueError("预算阈值不合法")

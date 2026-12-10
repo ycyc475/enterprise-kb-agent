@@ -209,3 +209,19 @@ def test_embedding_providers_enforce_isolated_spaces(client):
     assert isinstance(ds_embed, DashScopeEmbeddingProvider)
     assert isinstance(local_embed, LocalOpenAIEmbeddingProvider)
     assert ds_embed.embedding_space() != local_embed.embedding_space()
+
+
+def test_create_app_wires_local_openai_embedding_provider(test_settings):
+    from app.main import create_app
+
+    local_cfg = test_settings.model_copy(
+        update={
+            "embedding_provider": "local_openai",
+            "embedding_model": "bge-m3-1024",
+            "embedding_dimensions": 1024,
+            "local_llm_base_url": "http://127.0.0.1:11434/v1",
+        }
+    )
+    app = create_app(local_cfg)
+    assert isinstance(app.state.embedder, LocalOpenAIEmbeddingProvider)
+

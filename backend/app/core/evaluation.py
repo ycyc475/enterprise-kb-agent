@@ -164,8 +164,23 @@ def summarize_m6_live(qa_report: dict[str, Any]) -> dict[str, Any]:
     search_attempts = 0
     model_attempts = 0
     traces: list[dict[str, Any]] = []
+    route_by_source: dict[str, int] = {}
+    route_by_intent: dict[str, int] = {}
+    review_total = 0
+    review_passed = 0
 
     for row in results:
+        if row.get("route_source"):
+            src = str(row["route_source"])
+            route_by_source[src] = route_by_source.get(src, 0) + 1
+        if row.get("route_intent"):
+            intent = str(row["route_intent"])
+            route_by_intent[intent] = route_by_intent.get(intent, 0) + 1
+        ev_rev = row.get("evidence_review")
+        if isinstance(ev_rev, dict):
+            review_total += 1
+            if ev_rev.get("relevant") and ev_rev.get("supported"):
+                review_passed += 1
         turns = row.get("turns") or []
         q_total = 0.0
         for t in turns:
@@ -178,9 +193,21 @@ def summarize_m6_live(qa_report: dict[str, Any]) -> dict[str, Any]:
             model_attempts += int(run.get("model_attempts") or 0)
             if isinstance(t.get("trace"), dict):
                 traces.append(t["trace"])
+                if not row.get("route_source"):
+                    for ev in t["trace"].get("spans") or t["trace"].get("events") or []:
+                        meta = ev.get("meta") or {}
+                        if ev.get("type") == "routing" and meta.get("source"):
+                            src = str(meta["source"])
+                            route_by_source[src] = route_by_source.get(src, 0) + 1
+                            if meta.get("intent"):
+                                intent = str(meta["intent"])
+                                route_by_intent[intent] = route_by_intent.get(intent, 0) + 1
+                            break
         if turns:
             question_latencies.append(round(q_total, 3))
 
+    routed_total = sum(route_by_source.values())
+    fallback_count = route_by_source.get("fallback", 0)
     cost_raw = qa_report.get("full_run_estimated_cost_cny") or qa_report.get("estimated_cost_cny") or "0"
     total_cost = Decimal(str(cost_raw))
     avg_cost = (total_cost / total) if total else Decimal("0")
@@ -211,6 +238,22 @@ def summarize_m6_live(qa_report: dict[str, Any]) -> dict[str, Any]:
             "avg_per_case_cny": f"{avg_cost:.6f}",
             "avg_search_attempts": round(search_attempts / total, 2) if total else 0.0,
             "avg_model_attempts": round(model_attempts / total, 2) if total else 0.0,
+        },
+        "routing_summary": {
+            "total": routed_total,
+            "by_source": route_by_source,
+            "by_intent": route_by_intent,
+            "fallback_count": fallback_count,
+            "fallback_rate_pct": round((fallback_count / routed_total) * 100, 2)
+            if routed_total
+            else 0.0,
+        },
+        "evidence_review_summary": {
+            "total": review_total,
+            "passed": review_passed,
+            "pass_rate_pct": round((review_passed / review_total) * 100, 2)
+            if review_total
+            else 0.0,
         },
         "stage_traces": aggregate_stage_traces(traces),
     }

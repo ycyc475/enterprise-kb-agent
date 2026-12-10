@@ -339,3 +339,25 @@ def test_role_change_revokes_old_session(client, records):
     assert client.get(API + "/admin/users", headers=alice).status_code == 401
     fresh = login(client, "alice")
     assert client.get(API + "/admin/users", headers=fresh).status_code == 200
+
+
+def test_login_rate_limit_returns_429_and_health_reports_m7(client, records):
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["phase"] == "M7"
+    assert "workers" in health.json()
+
+    client.app.state.settings.login_rate_limit_per_minute = 2
+    for _ in range(2):
+        r = client.post(
+            API + "/auth/login",
+            json={"username": "alice", "password": "wrong-password"},
+        )
+        assert r.status_code == 401
+    blocked = client.post(
+        API + "/auth/login",
+        json={"username": "alice", "password": "wrong-password"},
+    )
+    assert blocked.status_code == 429
+    assert blocked.json()["error"]["code"] == "RATE_LIMITED"
+

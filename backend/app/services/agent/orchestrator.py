@@ -30,6 +30,7 @@ from app.services.chat_errors import public_error
 from app.services.chat_routing import route_question, system_answer
 from app.services.chat_sources import canonicalize
 from app.services.expenses import FIELDS as EXPENSE_FIELDS
+from app.services.memory import refresh_summary
 from app.services.routing import route_turn
 
 
@@ -151,11 +152,21 @@ async def generate(execution):
                 else 0
             )
             if remaining_models >= 2 and remaining_seconds > 15:
+                draft_excerpt = (answer.answer or "")[:400]
+                cited_refs = [
+                    execution.source_refs.get(str(c.chunk_id), str(c.chunk_id))
+                    for c in answer.citations
+                ]
+                draft_note = (
+                    f"\n以下为上一轮未通过核验的草稿，仅供纠错参考："
+                    f"\n草稿回答：{draft_excerpt}"
+                    f"\n已选引用编号：{cited_refs}"
+                )
                 feedback = (
                     "证据核验未通过（原因：irrelevant）。当前引用与问题不够直接相关，请更换具体关键词补查直接规定该事项的条款；若仍无直接依据，请返回insufficient_evidence。"
                     if review.reason == "irrelevant"
                     else "证据核验未通过（原因：unsupported）。候选回答包含原文未充分支持的结论，请仅保留所附原文明确支持的结论或补充缺失条款引用；若仍不足，请返回insufficient_evidence。"
-                )
+                ) + draft_note
                 answer = await _invoke_and_canonicalize([*history, HumanMessage(content=feedback)])
                 await execution.guard(label="复核修正后的回答与引用")
                 if answer.basis == "system_info":
@@ -172,6 +183,9 @@ async def generate(execution):
             if (
                 answer.status == "answered"
                 and answer.basis == "documents"
+                and execution.proposal is None
+                and execution.expense_proposal is None
+                and execution.estimate is None
                 and not (review.relevant and review.supported)
             ):
                 return Answer(
@@ -418,6 +432,10 @@ async def finish(execution, answer=None, reason=None, status="failed"):
         )
         conv.updated_at = now()
         await db.commit()
+        execution.finished_status = status
+        execution.finished_basis = answer.basis if answer else None
+        execution.finished_profile_revision = run.profile_revision
+        execution.finished_conv_id = conv.id
         log_event("agent.run_finished", duration_ms=total_ms, **finish_meta)
 
 
@@ -447,6 +465,20 @@ async def execute_run(app, run_id, *, already_claimed: bool = False):
             await execution.heartbeat()
         answer = await task
         await finish(execution, answer)
+        if (
+            getattr(execution, "finished_status", None) == "completed"
+            and getattr(execution, "finished_basis", None) != "system_info"
+            and getattr(app.state.settings, "memory_summary_enabled", True)
+            and getattr(execution, "finished_conv_id", None) is not None
+        ):
+            with suppress(Exception):
+                await refresh_summary(
+                    app,
+                    execution.finished_conv_id,
+                    execution.actor_id,
+                    execution.finished_profile_revision,
+                    run_id=run_id,
+                )
     except asyncio.CancelledError:
         raise
     except Exception as exc:

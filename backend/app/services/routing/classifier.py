@@ -7,6 +7,7 @@ import logging
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from app.core.errors import ApiError
 from app.core.telemetry import log_event
 from app.services.chat_models import reserve, settle
 from app.services.providers.llm import ChatProvider
@@ -118,6 +119,19 @@ async def classify_with_model(
         )
         response = await asyncio.wait_for(llm.ainvoke(messages), timeout=timeout_seconds)
         await settle(app.state.sessions, record_id, response, provider=provider_name)
+    except ApiError as exc:
+        if record_id is not None:
+            await settle(app.state.sessions, record_id, provider=provider_name)
+        if exc.code == "BUDGET_PAUSED":
+            raise
+        log_event(
+            "agent.routing_fallback",
+            level=logging.WARNING,
+            reason=exc.code,
+            model=router_model,
+            provider=provider_name,
+        )
+        return fallback_decision(question, l1_topics)
     except Exception as exc:
         if record_id is not None:
             await settle(app.state.sessions, record_id, provider=provider_name)

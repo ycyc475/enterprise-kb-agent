@@ -374,3 +374,45 @@ def test_middleware_hides_search_tool_when_search_closed(setup_chat):
 
     client.portal.call(exercise)
 
+
+def test_l2_routing_propagates_budget_paused_without_fallback(setup_chat):
+    from decimal import Decimal
+
+    import pytest
+
+    from app.core.errors import ApiError
+
+    client, _, _, _, alice, conv, _ = setup_chat
+    client.app.state.settings.router_model = "qwen3.7-flash"
+    run_resp, _ = submit(client, alice, conv, content="北京出差住宿标准是多少？")
+    run_id = uuid.UUID(run_resp["id"])
+
+    async def exercise():
+        async with client.app.state.sessions() as db:
+            run_row = await db.get(AgentRun, run_id)
+            run_row.status = "running"
+            db.add(
+                UsageRecord(
+                    operation="chat",
+                    model="qwen3.7-flash",
+                    status="estimated",
+                    estimated_cost=client.app.state.settings.budget_limit_cny + Decimal("1"),
+                )
+            )
+            await db.commit()
+        execution = Execution(client.app, run_id)
+        await execution.guard()
+        client.app.state.router_provider = ScriptedRouterProvider(
+            ScriptedRouterModel(decision={"intent": "policy_qa"})
+        )
+        with pytest.raises(ApiError) as exc:
+            await route_turn(execution, "北京出差住宿标准是多少？", [], {})
+        assert exc.value.code == "BUDGET_PAUSED"
+
+    try:
+        client.portal.call(exercise)
+    finally:
+        if hasattr(client.app.state, "router_provider"):
+            delattr(client.app.state, "router_provider")
+
+

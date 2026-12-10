@@ -18,33 +18,33 @@ SUMMARY_SYSTEM = """你是企业知识会话摘要器。请将已授权的历史
 仅保留用户已确认的业务背景、关注主题和已核对的上下文，禁止编造未提及的制度、金额或职级。"""
 
 
-async def load_valid_summary(
+async def load_valid_summary_with_deps(
     db,
     settings,
     user: User,
     kb_ids: list[uuid.UUID],
     conversation_id: uuid.UUID,
     profile_revision: int,
-) -> str | None:
-    """Return summary text ONLY if profile_revision matches and ALL dependent_version_ids remain visible."""
+) -> tuple[str | None, set[uuid.UUID]]:
+    """Return ``(summary_text, dependent_version_ids)`` ONLY if profile and versions remain visible."""
     summary = await db.scalar(
         select(ConversationSummary).where(ConversationSummary.conversation_id == conversation_id)
     )
     if summary is None or not summary.summary_text.strip():
-        return None
+        return None, set()
     if summary.profile_revision != profile_revision:
-        return None
+        return None, set()
 
     dep_ids: set[uuid.UUID] = set()
     for raw in summary.dependent_version_ids or []:
         try:
             dep_ids.add(uuid.UUID(str(raw)))
         except ValueError:
-            return None
+            return None, set()
 
     if dep_ids:
         if not kb_ids:
-            return None
+            return None, set()
         visible_versions = set(
             (
                 await db.scalars(
@@ -56,9 +56,24 @@ async def load_valid_summary(
             ).all()
         )
         if visible_versions != dep_ids:
-            return None
+            return None, set()
 
-    return summary.summary_text
+    return summary.summary_text, dep_ids
+
+
+async def load_valid_summary(
+    db,
+    settings,
+    user: User,
+    kb_ids: list[uuid.UUID],
+    conversation_id: uuid.UUID,
+    profile_revision: int,
+) -> str | None:
+    """Return summary text ONLY if profile_revision matches and ALL dependent_version_ids remain visible."""
+    text, _ = await load_valid_summary_with_deps(
+        db, settings, user, kb_ids, conversation_id, profile_revision
+    )
+    return text
 
 
 def _resolve_summary_provider(app):

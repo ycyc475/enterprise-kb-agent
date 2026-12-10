@@ -7,11 +7,12 @@ from contextlib import suppress
 from datetime import timedelta
 
 import psycopg
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from app.core.security import now
 from app.core.telemetry import log_event
-from app.models import AgentRun
+from app.models import AgentRun, Message, RunEvent
+from app.services.chat_errors import public_error
 
 WAKEUP_CHANNEL = "agent_run_wakeup"
 ZOMBIE_THRESHOLD_SECONDS = 60
@@ -58,6 +59,37 @@ async def reap_stale_runs(sessions, *, stale_seconds: int = ZOMBIE_THRESHOLD_SEC
         for run in stale:
             run.status = "failed"
             run.stop_reason = "INTERRUPTED"
+            if run.response_message_id is None:
+                msg = Message(
+                    conversation_id=run.conversation_id,
+                    role="assistant",
+                    content="本轮处理意外中断，请重新提问。",
+                    status="failed",
+                    structured_result={
+                        "missing_fields": [],
+                        "profile_revision": run.profile_revision,
+                        "error": public_error("INTERRUPTED"),
+                    },
+                )
+                db.add(msg)
+                await db.flush()
+                run.response_message_id = msg.id
+            seq = (
+                await db.scalar(
+                    select(func.coalesce(func.max(RunEvent.seq), 0)).where(
+                        RunEvent.run_id == run.id
+                    )
+                )
+            ) + 1
+            db.add(
+                RunEvent(
+                    run_id=run.id,
+                    seq=seq,
+                    event_type="finished",
+                    label="本轮已中断",
+                    meta={"stage": "finish", "status": "failed", "stop_reason": "INTERRUPTED"},
+                )
+            )
         if stale:
             await db.commit()
             log_event("worker.reaped_stale_runs", level=logging.WARNING, count=len(stale))
@@ -66,14 +98,16 @@ async def reap_stale_runs(sessions, *, stale_seconds: int = ZOMBIE_THRESHOLD_SEC
 
 async def _listen_wakeups(settings, wakeup: asyncio.Event) -> None:
     """Listen on PostgreSQL NOTIFY channel to wake the worker immediately on new runs."""
-    conninfo = (
-        f"host={settings.postgres_host} port={settings.postgres_port} "
-        f"dbname={settings.postgres_db} user={settings.postgres_app_user} "
-        f"password={settings.postgres_app_password.get_secret_value()}"
-    )
     while True:
         try:
-            async with await psycopg.AsyncConnection.connect(conninfo, autocommit=True) as conn:
+            async with await psycopg.AsyncConnection.connect(
+                host=settings.postgres_host,
+                port=settings.postgres_port,
+                dbname=settings.postgres_db,
+                user=settings.postgres_app_user,
+                password=settings.postgres_app_password.get_secret_value(),
+                autocommit=True,
+            ) as conn:
                 await conn.execute(f"LISTEN {WAKEUP_CHANNEL}")
                 async for _ in conn.notifies():
                     wakeup.set()
@@ -118,14 +152,27 @@ async def chat_worker(app):
                 last_reap = loop_now
 
             await semaphore.acquire()
-            run_id = await claim_next_run(app.state.sessions, worker_id)
-            if run_id is not None:
-                task = asyncio.create_task(_run_claimed(run_id))
-                in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
+            try:
+                run_id = await claim_next_run(app.state.sessions, worker_id)
+                if run_id is not None:
+                    task = asyncio.create_task(_run_claimed(run_id))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+                    continue
+                semaphore.release()
+            except asyncio.CancelledError:
+                semaphore.release()
+                raise
+            except Exception as exc:
+                semaphore.release()
+                log_event(
+                    "worker.claim_failed",
+                    level=logging.ERROR,
+                    error_type=type(exc).__name__,
+                )
+                await asyncio.sleep(1.0)
                 continue
 
-            semaphore.release()
             wakeup.clear()
             with suppress(TimeoutError):
                 await asyncio.wait_for(wakeup.wait(), timeout=0.3)

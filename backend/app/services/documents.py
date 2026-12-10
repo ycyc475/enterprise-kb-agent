@@ -503,6 +503,7 @@ def hit_out(chunk, version, doc):
         "original_name": version.original_name,
         "version_no": version.version_no,
         "content": chunk.content,
+        "parent_content": chunk.parent_content,
         "anchor": chunk.anchor,
         "download_path": f"/documents/{doc.id}/versions/{version.id}/download",
     }

@@ -3,6 +3,7 @@
 import logging
 
 from sqlalchemy import func, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.telemetry import log_event
 from app.models import DocumentChunk
@@ -69,7 +70,16 @@ async def hybrid_search(
     if mode == "tsvector":
         keyword_rows = await _tsvector_recall(db, base, query, tokens_fn, limit=20)
     else:
-        keyword_rows = await _bm25_recall(db, base, query, limit=20)
+        try:
+            async with db.begin_nested():
+                keyword_rows = await _bm25_recall(db, base, query, limit=20)
+        except SQLAlchemyError as exc:
+            log_event(
+                "retrieval.bm25_fallback",
+                level=logging.WARNING,
+                error_type=type(exc).__name__,
+            )
+            keyword_rows = await _tsvector_recall(db, base, query, tokens_fn, limit=20)
 
     distance = DocumentChunk.embedding.cosine_distance(vector)
     vector_rows = (await db.execute(base.order_by(distance, DocumentChunk.id).limit(20))).all()

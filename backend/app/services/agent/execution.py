@@ -16,6 +16,7 @@ from app.models import (
     AuthTokenFamily,
     Conversation,
     DocumentChunk,
+    DocumentVersion,
     EmployeeProfile,
     Message,
     RunEvent,
@@ -41,7 +42,9 @@ class Execution:
         self.profile = {}
         self.trip = {}
         self.expense = {}
+        self.memory_loaded = False
         self.memory_summary = None
+        self.summary_dependent_versions: set[uuid.UUID] = set()
         self.user_preferences = {}
         self.kb_ids = []
         self.proposal = None
@@ -135,11 +138,29 @@ class Execution:
             self.conversation_id = conv.id
             self.deadline_at = run.deadline_at
             self.expense = conv.expense_context or {}
-            memory_ctx = await load_memory_context(
-                db, self.app.state.settings, user, self.kb_ids, conv, run
-            )
-            self.memory_summary = memory_ctx["summary"]
-            self.user_preferences = memory_ctx["preferences"]
+            if not self.memory_loaded:
+                memory_ctx = await load_memory_context(
+                    db, self.app.state.settings, user, self.kb_ids, conv, run
+                )
+                self.memory_summary = memory_ctx["summary"]
+                self.summary_dependent_versions = set(
+                    memory_ctx.get("summary_dependent_versions") or ()
+                )
+                self.user_preferences = memory_ctx["preferences"]
+                self.memory_loaded = True
+            elif self.memory_summary and self.summary_dependent_versions:
+                visible_versions = set(
+                    (
+                        await db.scalars(
+                            documents.visible_chunks(user, self.kb_ids, self.app.state.settings)
+                            .with_only_columns(DocumentVersion.id)
+                            .where(DocumentVersion.id.in_(self.summary_dependent_versions))
+                            .distinct()
+                        )
+                    ).all()
+                )
+                if visible_versions != self.summary_dependent_versions:
+                    self.memory_summary = None
             self.context_revision = run.context_revision
             self.budget_confirmed = run.config_snapshot.get("budget_confirmed", False)
             self.model_attempts = run.model_attempts
