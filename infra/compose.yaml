@@ -2,7 +2,12 @@ name: ${COMPOSE_PROJECT_NAME:-enterprise-kb-agent-local}
 
 services:
   db:
-    image: ${PGVECTOR_IMAGE:-pgvector/pgvector@sha256:7d0a41464797aeb9862dfdc0bbf1526b82cfd324cdd8036df19e3545f4a9ccb8}
+    build:
+      context: .
+      dockerfile: db.Dockerfile
+      args:
+        PGVECTOR_IMAGE: ${PGVECTOR_IMAGE:-pgvector/pgvector@sha256:7d0a41464797aeb9862dfdc0bbf1526b82cfd324cdd8036df19e3545f4a9ccb8}
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-enterprise_kb}
       POSTGRES_USER: ${POSTGRES_USER:-kb_bootstrap}

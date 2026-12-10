@@ -21,6 +21,7 @@ from app.services.auth import allowed_kbs
 from app.services.embedding import space
 from app.services.management import lock_admin
 from app.services.parsing import parse
+from app.services.retrieval import hybrid_search, tokenize_for_bm25
 
 
 def blob_path(settings, key):
@@ -360,6 +361,7 @@ async def run_job(app, job_id):
             previous_state = audit_state(doc, version)
             await db.execute(delete(DocumentChunk).where(DocumentChunk.version_id == version_id))
             for ordinal, (part, vector) in enumerate(zip(parts, vectors, strict=True)):
+                heading = str(part.anchor.get("heading", ""))
                 db.add(
                     DocumentChunk(
                         version_id=version_id,
@@ -367,6 +369,9 @@ async def run_job(app, job_id):
                         content=part.content,
                         anchor=part.anchor,
                         search_vector=func.to_tsvector("simple", tokens(part.content)),
+                        bm25_title_heading=tokenize_for_bm25(f"{doc.title} {heading}"),
+                        bm25_body=tokenize_for_bm25(part.content),
+                        parent_content=part.parent_content,
                         embedding=vector,
                     )
                 )
@@ -536,33 +541,19 @@ async def search(app, db, context, query, kb_ids, *, run_id=None):
     if not set(kb_ids).issubset(allowed):
         raise ApiError(404, "NOT_FOUND", "知识库授权已变化，请刷新范围")
     base = visible_chunks(user, kb_ids, app.state.settings)
-    keyword_query = " | ".join(dict.fromkeys(tokens(query).split()))
-    tsquery = func.to_tsquery("simple", keyword_query)
-    keyword_rows = (
-        (
-            await db.execute(
-                base.where(DocumentChunk.search_vector.op("@@")(tsquery))
-                .order_by(
-                    func.ts_rank_cd(DocumentChunk.search_vector, tsquery).desc(), DocumentChunk.id
-                )
-                .limit(20)
-            )
-        ).all()
-        if keyword_query
-        else []
+    items = await hybrid_search(
+        app,
+        db,
+        base,
+        query,
+        vector,
+        hit_out,
+        tokens,
+        actor_id=user.id,
+        run_id=run_id,
+        mode="bm25_rerank",
+        top_k=6,
     )
-    distance = DocumentChunk.embedding.cosine_distance(vector)
-    vector_rows = (await db.execute(base.order_by(distance, DocumentChunk.id).limit(20))).all()
-    merged = {}
-    for branch, rows in [("keyword", keyword_rows), ("vector", vector_rows)]:
-        for rank, row in enumerate(rows, 1):
-            chunk, version, doc = row
-            item = merged.setdefault(
-                str(chunk.id), {**hit_out(chunk, version, doc), "score": 0.0, "branches": []}
-            )
-            item["score"] += 1 / (60 + rank)
-            item["branches"].append(branch)
-    items = sorted(merged.values(), key=lambda item: (-item["score"], item["chunk_id"]))[:6]
     return {
         "items": items,
         "total": len(items),

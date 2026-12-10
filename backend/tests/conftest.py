@@ -42,6 +42,7 @@ def test_settings():
     try:
         with bootstrap_connection(settings) as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            conn.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
         migrate(settings)
         yield settings
     finally:

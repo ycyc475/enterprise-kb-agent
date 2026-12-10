@@ -155,6 +155,14 @@ class DocumentChunk(Base):
     __table_args__ = (
         Index("uq_chunk_ordinal", "version_id", "ordinal", unique=True),
         Index("ix_chunks_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_document_chunks_bm25",
+            "id",
+            "version_id",
+            text("(bm25_title_heading::pdb.whitespace)"),
+            text("(bm25_body::pdb.whitespace)"),
+            postgresql_using="bm25",
+        ),
     )
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     version_id: Mapped[uuid.UUID] = mapped_column(
@@ -164,6 +172,9 @@ class DocumentChunk(Base):
     content: Mapped[str] = mapped_column(Text)
     anchor: Mapped[dict] = mapped_column(JSONB)
     search_vector: Mapped[str] = mapped_column(TSVECTOR)
+    bm25_title_heading: Mapped[str] = mapped_column(Text, default="", server_default="")
+    bm25_body: Mapped[str] = mapped_column(Text, default="", server_default="")
+    parent_content: Mapped[str | None] = mapped_column(Text)
     embedding: Mapped[list[float]] = mapped_column(Vector(1024))
 
 
@@ -262,6 +273,7 @@ class AgentRun(Timestamps, Base):
             unique=True,
             postgresql_where=text("status IN ('queued','running')"),
         ),
+        Index("ix_agent_runs_status_heartbeat", "status", "heartbeat_at"),
         CheckConstraint(
             "status IN ('queued','running','completed','needs_clarification','insufficient_evidence','partial','failed','cancelled','timeout')",
             name="ck_run_status",
@@ -288,6 +300,9 @@ class AgentRun(Timestamps, Base):
     profile_revision: Mapped[int] = mapped_column(Integer)
     context_revision: Mapped[int] = mapped_column(Integer)
     config_snapshot: Mapped[dict] = mapped_column(JSONB)
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    route_intent: Mapped[str | None] = mapped_column(String(32))
 
 
 class RunEvent(Base):
@@ -397,3 +412,31 @@ class AuditEvent(Base):
     before_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     after_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ConversationSummary(Timestamps, Base):
+    __tablename__ = "conversation_summaries"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    summary_text: Mapped[str] = mapped_column(Text)
+    covered_until_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL")
+    )
+    profile_revision: Mapped[int] = mapped_column(Integer)
+    dependent_version_ids: Mapped[list] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
+
+
+class UserPreference(Timestamps, Base):
+    __tablename__ = "user_preferences"
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    default_city: Mapped[str | None] = mapped_column(String(64))
+    response_style: Mapped[str] = mapped_column(
+        String(16), default="balanced", server_default="balanced"
+    )
+    extra: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))

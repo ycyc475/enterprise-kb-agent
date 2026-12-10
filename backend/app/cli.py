@@ -33,6 +33,8 @@ def bootstrap_connection(settings: Settings, dbname: str | None = None):
 
 def prepare_db(settings: Settings):
     with bootstrap_connection(settings) as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        conn.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
         exists = conn.execute(
             "SELECT 1 FROM pg_roles WHERE rolname=%s", (settings.postgres_app_user,)
         ).fetchone()

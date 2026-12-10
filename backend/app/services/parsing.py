@@ -14,6 +14,39 @@ from app.core.errors import ApiError
 class Part:
     content: str
     anchor: dict
+    parent_content: str | None = None
+
+
+def _split_semantic(content: str, *, target: int = 520, max_size: int = 600, overlap: int = 100):
+    """Split text along paragraph/sentence boundaries with controlled overlap."""
+    length = len(content)
+    if length <= max_size:
+        return [(0, content)]
+
+    boundaries = ("\n\n", "。", "；", "！", "？", "\n")
+    chunks: list[tuple[int, str]] = []
+    start = 0
+    while start < length:
+        if length - start <= max_size:
+            chunks.append((start, content[start:]))
+            break
+        window_end = min(start + max_size, length)
+        min_cut = start + min(target // 2, 240)
+        cut = -1
+        for sep in boundaries:
+            idx = content.rfind(sep, min_cut, window_end)
+            if idx != -1:
+                cut = idx + len(sep)
+                break
+        if cut == -1:
+            cut = window_end
+        piece = content[start:cut]
+        chunks.append((start, piece))
+        next_start = max(cut - overlap, start + 1)
+        if next_start >= length:
+            break
+        start = next_start
+    return chunks
 
 
 def invalid(message, code="PARSE_FAILED"):
@@ -35,13 +68,15 @@ def parse(data: bytes, fmt: str, settings) -> tuple[list[Part], int]:
         if not indexed:
             return
         # Anchor applies to every window; no merging across pages/sections/table rows.
-        for offset in range(0, len(content), 680):
-            piece = content[offset : offset + 800]
+        parent_text = content[:1500]
+        for offset, piece in _split_semantic(content):
             parts.append(
-                Part(piece, {**anchor, "char_start": offset, "char_end": offset + len(piece)})
+                Part(
+                    piece,
+                    {**anchor, "char_start": offset, "char_end": offset + len(piece)},
+                    parent_content=parent_text,
+                )
             )
-            if offset + 800 >= len(content):
-                break
 
     try:
         if fmt == "md":
