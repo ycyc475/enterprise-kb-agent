@@ -49,6 +49,7 @@ class Execution:
         self.knowledge_question = ""
         self.system_reply = ""
         self.system_metadata = {}
+        self.route_decision = None
         self.evidence_review = None
         self.source_refs = {}
         self.exposed_sources = set()

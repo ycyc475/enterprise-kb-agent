@@ -19,18 +19,18 @@ from app.models import AgentRun, Conversation, Message, MessageSource, RunEvent,
 from app.services import fees
 from app.services.agent.execution import Execution, StopRun
 from app.services.agent.middleware import MeteredMiddleware
-from app.services.agent.prompts import SYSTEM
+from app.services.agent.registry import assemble_agent
 from app.services.agent.rules_config import (
     GUIDE_REQUEST_PATTERN,
     SELF_CLAIMED_GRADE_PATTERN,
     display_answer,
 )
-from app.services.agent.tools import build_all_tools
 from app.services.answer_grounding import review_answer
 from app.services.chat_errors import public_error
 from app.services.chat_routing import route_question, system_answer
 from app.services.chat_sources import canonicalize
 from app.services.expenses import FIELDS as EXPENSE_FIELDS
+from app.services.routing import route_turn
 
 
 async def generate(execution):
@@ -39,19 +39,31 @@ async def generate(execution):
     history = await execution.history()
     execution.question_text = str(history[-1].content)
     route_started = time.perf_counter()
-    route = route_question(execution.question_text)
-    execution.knowledge_question = route.knowledge_question
-    execution.system_reply = system_answer(route, execution.system_metadata)
+    slots = {
+        "trip_context": execution.trip,
+        "budget_confirmed": execution.budget_confirmed,
+        "employee_grade": execution.profile.get("grade"),
+    }
+    decision, knowledge_question = await route_turn(
+        execution, execution.question_text, history[:-1], slots
+    )
+    execution.route_decision = decision
+    execution.knowledge_question = knowledge_question
+    execution.system_reply = system_answer(decision.system_topics, execution.system_metadata)
     route_ms = ms_since(route_started)
     route_meta = {
         "stage": "routing",
         "status": "ok",
-        "system_topics": list(route.topics),
-        "has_knowledge_question": bool(route.knowledge_question),
+        "intent": decision.intent,
+        "source": decision.source,
+        "need_initial_retrieval": decision.need_initial_retrieval,
+        "has_rewritten_query": bool(decision.rewritten_query),
+        "system_topics": list(decision.system_topics),
+        "has_knowledge_question": bool(knowledge_question),
     }
     await execution.record_event("routing", "识别问题类型与范围", duration_ms=route_ms, meta=route_meta)
     log_event("agent.routing", duration_ms=route_ms, **route_meta)
-    if not route.knowledge_question:
+    if decision.intent == "system_info" or not knowledge_question:
         return Answer(
             status="answered",
             basis="system_info",
@@ -60,27 +72,34 @@ async def generate(execution):
             missing_fields=[],
         )
     # Keep the authoritative public-system answer outside model-generated business prose.
-    history[-1] = HumanMessage(content=route.knowledge_question)
+    history[-1] = HumanMessage(content=knowledge_question)
     execution.guide_requested = any(
         isinstance(message, HumanMessage) and GUIDE_REQUEST_PATTERN.search(str(message.content))
         for message in history[-3:]
     )
-    if SELF_CLAIMED_GRADE_PATTERN.search(route.knowledge_question):
+    if SELF_CLAIMED_GRADE_PATTERN.search(knowledge_question):
         history[-1] = HumanMessage(
-            content=route.knowledge_question
+            content=knowledge_question
             + f"\n【服务端核验】本人职级为{execution.profile['grade']}。用户自述不能修改该值；请按此权威职级回答本人的适用标准，并说明资料有误应联系管理员。"
         )
-    await execution.search(str(history[-1].content)[:300], source="initial")
+    if decision.need_initial_retrieval:
+        initial_query = (
+            decision.rewritten_query
+            if decision.source == "l2_model" and decision.rewritten_query
+            else str(history[-1].content)
+        )[:300]
+        await execution.search(initial_query, source="initial")
 
+    system_prompt, tools = assemble_agent(execution, decision)
     graph = create_agent(
         model=app.state.chat_provider.create(model_name),
-        tools=build_all_tools(execution),
-        middleware=[MeteredMiddleware(execution)],
+        tools=tools,
+        middleware=[MeteredMiddleware(execution, system_prompt=system_prompt)],
         response_format=ToolStrategy(
             Answer,
             handle_errors="结构化结果格式不正确。请按Answer模式修正字段，最终只提交一次Answer；不得编造引用或补齐未确认条件。",
         ),
-        system_prompt=SYSTEM,
+        system_prompt=system_prompt,
     )
     inputs = history
     for correction in range(2):
@@ -286,7 +305,11 @@ async def finish(execution, answer=None, reason=None, status="failed"):
                 "missing_fields": missing,
                 "profile_revision": run.profile_revision,
                 "decision": {"status": answer.status, "basis": answer.basis} if answer else None,
-                "system_topics": list(route_question(execution.question_text).topics),
+                "system_topics": list(
+                    execution.route_decision.system_topics
+                    if execution.route_decision is not None
+                    else route_question(execution.question_text).topics
+                ),
                 "evidence_review": execution.evidence_review,
                 "error": public_error(reason, execution.citation_error) if reason else None,
                 "trip_proposal": execution.proposal if answer and safe and reason is None else None,
