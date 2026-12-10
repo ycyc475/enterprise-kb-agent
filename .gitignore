@@ -1,6 +1,9 @@
+# Secrets / local env
 .env
 .env.*
 !.env.example
+
+# Local stage artifacts (test reports, screenshots, evaluation archives)
 .cache/
 .m0/
 .m1/
@@ -12,6 +15,16 @@
 frontend/.m0/
 frontend/playwright-report/
 frontend/test-results/
+
+# Internal design docs & dev records (kept locally only; README screenshots are published)
+docs/*
+!docs/assets/
+data/manual_test/
+
+# Personal study materials
+企业知识问答Agent-面试题库*
+
+# Python / Node / build outputs
 .venv/
 __pycache__/
 *.py[cod]
@@ -20,6 +33,8 @@ __pycache__/
 node_modules/
 dist/
 data/runtime/
+
+# Misc
 *.log
 *.tmp
 .DS_Store

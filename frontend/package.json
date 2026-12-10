@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "m0:probe": "node ../scripts/m0_frontend_probe.mjs",
     "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
