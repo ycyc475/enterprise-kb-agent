@@ -70,14 +70,21 @@ class MeteredMiddleware(AgentMiddleware):
                 else m
                 for m in request.messages
             ]
+            active_tools = (
+                [t for t in request.tools if getattr(t, "name", "") != "search_knowledge"]
+                if execution.search_closed
+                else request.tools
+            )
             revised = request.override(
-                system_message=SystemMessage(content=system), messages=messages
+                system_message=SystemMessage(content=system),
+                messages=messages,
+                tools=active_tools,
             )
             payload = {
                 "system": system,
                 "messages": [m.model_dump() for m in messages],
                 "schema": Answer.model_json_schema(),
-                "tools": [convert_to_openai_tool(t) for t in request.tools],
+                "tools": [convert_to_openai_tool(t) for t in active_tools],
             }
             record = await reserve(
                 app.state.sessions,

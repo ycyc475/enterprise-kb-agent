@@ -83,7 +83,13 @@ async def generate(execution):
             content=knowledge_question
             + f"\n【服务端核验】本人职级为{execution.profile['grade']}。用户自述不能修改该值；请按此权威职级回答本人的适用标准，并说明资料有误应联系管理员。"
         )
-    if decision.need_initial_retrieval:
+    skip_trip_proposal_retrieval = (
+        decision.source == "l2_model"
+        and decision.intent == "trip_budget"
+        and not execution.budget_confirmed
+        and not execution.guide_requested
+    )
+    if decision.need_initial_retrieval and not skip_trip_proposal_retrieval:
         initial_query = (
             decision.rewritten_query
             if decision.source == "l2_model" and decision.rewritten_query

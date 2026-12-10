@@ -276,16 +276,27 @@ def test_dynamic_registry_binds_tools_by_intent(setup_chat):
     )
     assert [t.name for t in policy_tools] == ["search_knowledge", "get_employee_profile"]
 
-    _, trip_tools = assemble_agent(
+    _, trip_proposal_tools = assemble_agent(
         execution,
         RouteDecision(intent="trip_budget", need_initial_retrieval=True, source="l2_model"),
     )
-    assert [t.name for t in trip_tools] == [
+    assert [t.name for t in trip_proposal_tools] == [
+        "propose_trip_context",
+        "get_employee_profile",
+    ]
+
+    execution.budget_confirmed = True
+    _, trip_confirmed_tools = assemble_agent(
+        execution,
+        RouteDecision(intent="trip_budget", need_initial_retrieval=True, source="l2_model"),
+    )
+    assert [t.name for t in trip_confirmed_tools] == [
         "search_knowledge",
         "get_employee_profile",
         "propose_trip_context",
         "calculate_travel_budget",
     ]
+    execution.budget_confirmed = False
 
     _, expense_tools = assemble_agent(
         execution,
@@ -313,3 +324,53 @@ def test_dynamic_registry_binds_tools_by_intent(setup_chat):
         RouteDecision(intent="mixed", need_initial_retrieval=True, source="l2_model"),
     )
     assert len(mixed_tools) == 5
+
+
+def test_middleware_hides_search_tool_when_search_closed(setup_chat):
+    from langchain_core.messages import HumanMessage
+
+    from app.services.agent.middleware import MeteredMiddleware
+    from app.services.agent.tools import build_all_tools
+
+    client, _, _, _, alice, conv, _ = setup_chat
+    run, _ = submit(client, alice, conv, content="公司工资制度规定每月几号发薪？")
+    run_id = uuid.UUID(run["id"])
+
+    class FakeRequest:
+        def __init__(self, tools):
+            self.messages = [HumanMessage(content="公司工资制度规定每月几号发薪？")]
+            self.tools = tools
+
+        def override(self, **kwargs):
+            return kwargs
+
+    class FakeResponse:
+        def __init__(self):
+            self.result = [
+                AIMessage(
+                    content="done",
+                    usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+                )
+            ]
+
+    async def exercise():
+        async with client.app.state.sessions() as db:
+            row = await db.get(AgentRun, run_id)
+            row.status = "running"
+            await db.commit()
+        execution = Execution(client.app, run_id)
+        await execution.guard()
+        execution.search_closed = True
+        middleware = MeteredMiddleware(execution)
+        captured = {}
+
+        async def handler(revised):
+            captured["tools"] = [t.name for t in revised["tools"]]
+            return FakeResponse()
+
+        await middleware.awrap_model_call(FakeRequest(build_all_tools(execution)), handler)
+        assert "search_knowledge" not in captured["tools"]
+        assert "get_employee_profile" in captured["tools"]
+
+    client.portal.call(exercise)
+

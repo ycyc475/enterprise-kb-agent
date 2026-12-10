@@ -43,7 +43,13 @@ def assemble_agent(execution, decision: RouteDecision | None) -> tuple[str, list
         ]
 
     if decision.intent == "trip_budget":
-        prompt = "\n".join([BASE_SYSTEM_PROMPT, POLICY_QA_RULES, TRIP_RULES])
+        if not execution.budget_confirmed and not execution.guide_requested:
+            prompt = "\n".join([BASE_SYSTEM_PROMPT, TRIP_RULES])
+            return prompt, [
+                build_propose_trip_context_tool(execution),
+                build_get_employee_profile_tool(execution),
+            ]
+        prompt = "\n".join([BASE_SYSTEM_PROMPT, TRIP_RULES, POLICY_QA_RULES])
         return prompt, [
             build_search_knowledge_tool(execution),
             build_get_employee_profile_tool(execution),
