@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { api, get, post, patch, errorMessage } from "../api";
+import { api, get, post, patch, errorMessage, getToken } from "../api";
 import { useAuth } from "../stores/auth";
 import type { KnowledgeBase, Page } from "../types";
 import ExpenseForm from "../components/ExpenseForm.vue";
@@ -181,12 +181,120 @@ const reasons: Record<string, string> = {
   CANCELLED: "用户已取消本轮",
 };
 let timer: ReturnType<typeof setInterval> | undefined,
+  sseController: AbortController | null = null,
   eventSeq = 0,
   failures = 0,
   alive = true;
 function stopPoll() {
   if (timer) clearInterval(timer);
   timer = undefined;
+  if (sseController) {
+    sseController.abort();
+    sseController = null;
+  }
+  failures = 0;
+}
+async function finalizeRun() {
+  stopPoll();
+  await loadMessages();
+  await listConversations();
+  await auth.loadMe();
+  if (current.value) {
+    current.value = await get<Conversation>(
+      `/conversations/${current.value.id}`,
+    );
+    setTrip(current.value.trip_context);
+  }
+}
+function startFallbackPolling() {
+  if (!alive || !run.value || timer) return;
+  timer = setInterval(() => void poll(), 700);
+  void poll();
+}
+function startWatch() {
+  stopPoll();
+  if (!run.value || !alive) return;
+  const id = run.value.id;
+  const token = getToken();
+  if (!token || typeof ReadableStream === "undefined") {
+    startFallbackPolling();
+    return;
+  }
+  const controller = new AbortController();
+  sseController = controller;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: "text/event-stream",
+  };
+  if (eventSeq > 0) headers["Last-Event-ID"] = String(eventSeq);
+
+  void (async () => {
+    try {
+      const response = await fetch(`/api/v1/runs/${id}/events/stream`, {
+        headers,
+        credentials: "include",
+        signal: controller.signal,
+      });
+      if (!response.ok || !response.body) {
+        if (!controller.signal.aborted && run.value?.id === id) {
+          startFallbackPolling();
+        }
+        return;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let terminal = false;
+
+      const handleBlock = async (block: string) => {
+        let eventName = "message";
+        let dataLine = "";
+        for (const rawLine of block.split(/\r?\n/)) {
+          if (rawLine.startsWith("event:")) eventName = rawLine.slice(6).trim();
+          else if (rawLine.startsWith("data:"))
+            dataLine += (dataLine ? "\n" : "") + rawLine.slice(5).trim();
+          else if (rawLine.startsWith("id:")) {
+            const parsedId = Number(rawLine.slice(3).trim());
+            if (Number.isFinite(parsedId) && parsedId > eventSeq)
+              eventSeq = parsedId;
+          }
+        }
+        if (!dataLine || run.value?.id !== id || !alive) return;
+        const payload = JSON.parse(dataLine);
+        if (eventName === "stage") {
+          if (typeof payload.seq === "number" && payload.seq > eventSeq)
+            eventSeq = payload.seq;
+          if (payload.label) progress.value.push(String(payload.label));
+        } else if (
+          eventName === "completed" ||
+          eventName === "error" ||
+          eventName === "cancelled"
+        ) {
+          terminal = true;
+          if (payload.run) run.value = payload.run as Run;
+          await finalizeRun();
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          if (block.trim()) await handleBlock(block);
+        }
+      }
+      if (!terminal && !controller.signal.aborted && run.value?.id === id) {
+        startFallbackPolling();
+      }
+    } catch {
+      if (!controller.signal.aborted && run.value?.id === id && alive) {
+        startFallbackPolling();
+      }
+    }
+  })();
 }
 function setTrip(value: Trip) {
   destination.value = value.destination || "";
@@ -275,8 +383,7 @@ async function open(id: string) {
     await loadMessages();
     if (conv.active_run_id) {
       run.value = await get<Run>(`/runs/${conv.active_run_id}`);
-      timer = setInterval(() => void poll(), 700);
-      await poll();
+      startWatch();
     } else {
       run.value = conv.latest_run;
     }
@@ -552,8 +659,7 @@ async function deliver() {
         `/conversations/${current.value.id}`,
       );
     await loadMessages();
-    stopPoll();
-    timer = setInterval(() => void poll(), 700);
+    startWatch();
     await poll();
     await listConversations();
   } catch (e) {

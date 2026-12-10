@@ -1,16 +1,20 @@
+import asyncio
+import json
 import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import select
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.router import ok
 from app.chat_protocol import ConversationCreate, ConversationPatch, MessageSubmit, TripPatch
 from app.core.db import get_db
-from app.models import Conversation, RunEvent
+from app.models import AgentRun, Conversation, Message, RunEvent, User
 from app.services import auth
 from app.services import conversations as service
+from app.services.chat_errors import public_error
 
 router = APIRouter(prefix="/api/v1")
 
@@ -185,6 +189,99 @@ async def events(
     )
 
 
+@router.get("/runs/{run_id}/events/stream")
+async def stream_events(
+    run_id: uuid.UUID,
+    request: Request,
+    after_seq: int = Query(default=0, ge=0),
+    context=Depends(auth.ready_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.own_run(db, context.user.id, run_id)
+    last_event_id = request.headers.get("last-event-id")
+    start_seq = after_seq
+    if last_event_id and last_event_id.isdigit():
+        start_seq = max(start_seq, int(last_event_id))
+
+    sessions = request.app.state.sessions
+    settings = request.app.state.settings
+    user_id = context.user.id
+
+    def _format_sse(event_name: str, payload: dict, event_id: int | None = None) -> str:
+        lines = []
+        if event_id is not None:
+            lines.append(f"id: {event_id}")
+        lines.append(f"event: {event_name}")
+        lines.append(f"data: {json.dumps(payload, ensure_ascii=False)}")
+        return "\n".join(lines) + "\n\n"
+
+    async def event_generator():
+        seq = start_seq
+        while True:
+            if await request.is_disconnected():
+                break
+            async with sessions() as session:
+                rows = (
+                    await session.scalars(
+                        select(RunEvent)
+                        .where(RunEvent.run_id == run_id, RunEvent.seq > seq)
+                        .order_by(RunEvent.seq)
+                        .limit(100)
+                    )
+                ).all()
+                for row in rows:
+                    seq = row.seq
+                    yield _format_sse(
+                        "stage",
+                        {
+                            "seq": row.seq,
+                            "type": row.event_type,
+                            "label": row.label,
+                            "duration_ms": row.duration_ms,
+                            "meta": row.meta,
+                            "created_at": row.created_at.isoformat() if row.created_at else None,
+                        },
+                        event_id=row.seq,
+                    )
+                current_run = await session.get(AgentRun, run_id)
+                if current_run is None:
+                    yield _format_sse("error", {"error": public_error("RUN_STOPPED")})
+                    break
+                if current_run.status not in service.ACTIVE:
+                    msg_data = None
+                    if current_run.response_message_id:
+                        msg_row = await session.get(Message, current_run.response_message_id)
+                        user_row = await session.get(User, user_id)
+                        if msg_row is not None and user_row is not None:
+                            msg_data = await service.message_out(
+                                session, settings, user_row, msg_row
+                            )
+                    payload = {"run": service.run_out(current_run), "message": msg_data}
+                    if current_run.status == "cancelled":
+                        yield _format_sse("cancelled", payload, event_id=seq)
+                    elif current_run.status in {"failed", "timeout"}:
+                        payload["error"] = (
+                            public_error(current_run.stop_reason)
+                            if current_run.stop_reason
+                            else None
+                        )
+                        yield _format_sse("error", payload, event_id=seq)
+                    else:
+                        yield _format_sse("completed", payload, event_id=seq)
+                    break
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/runs/{run_id}/trace")
 async def trace(
     run_id: uuid.UUID,
@@ -208,6 +305,9 @@ async def cancel(
         run.cancel_requested = True
         if run.status == "queued":
             run.status, run.stop_reason = "cancelled", "CANCELLED"
+        await db.execute(
+            text("SELECT pg_notify('agent_run_wakeup', :payload)"), {"payload": str(run.id)}
+        )
         await db.commit()
     return ok(request, service.run_out(run))
 

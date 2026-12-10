@@ -9,7 +9,7 @@ import openai
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import HumanMessage
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from app.chat_protocol import Answer
 from app.core.errors import ApiError
@@ -381,6 +381,8 @@ async def finish(execution, answer=None, reason=None, status="failed"):
                     )
                 )
         run.status, run.stop_reason, run.response_message_id = status, reason, message.id
+        if execution.route_decision is not None:
+            run.route_intent = execution.route_decision.intent
         seq = (
             await db.scalar(
                 select(func.coalesce(func.max(RunEvent.seq), 0)).where(RunEvent.run_id == run.id)
@@ -413,21 +415,29 @@ async def finish(execution, answer=None, reason=None, status="failed"):
         log_event("agent.run_finished", duration_ms=total_ms, **finish_meta)
 
 
-async def execute_run(app, run_id):
+async def execute_run(app, run_id, *, already_claimed: bool = False):
     async with app.state.sessions() as db:
         run = await db.get(AgentRun, run_id, with_for_update=True)
-        if not run or run.status != "queued":
+        if not run:
             return
-        run.status = "running"
+        if already_claimed:
+            if run.status != "running":
+                return
+        else:
+            if run.status != "queued":
+                return
+            run.status = "running"
+        run.heartbeat_at = now()
         await db.commit()
     trace_token = trace_id_var.set(str(run_id))
     run_token = run_id_var.set(str(run_id))
     execution = Execution(app, run_id)
     log_event("agent.run_started", run_id=str(run_id))
+    heartbeat_interval = float(getattr(app.state.settings, "run_heartbeat_seconds", 1.0))
     task = asyncio.create_task(generate(execution))
     try:
         while not task.done():
-            await asyncio.wait({task}, timeout=0.25)
+            await asyncio.wait({task}, timeout=heartbeat_interval)
             await execution.heartbeat()
         answer = await task
         await finish(execution, answer)
@@ -458,30 +468,4 @@ async def execute_run(app, run_id):
         trace_id_var.reset(trace_token)
 
 
-async def chat_worker(app):
-    async with app.state.engine.connect() as conn:
-        if not await conn.scalar(text("SELECT pg_try_advisory_lock(8174205)")):
-            return
-        await conn.commit()
-        try:
-            async with app.state.sessions() as db:
-                for run in (
-                    await db.scalars(select(AgentRun).where(AgentRun.status == "running"))
-                ).all():
-                    run.status, run.stop_reason = "failed", "INTERRUPTED"
-                await db.commit()
-            while True:
-                async with app.state.sessions() as db:
-                    run_id = await db.scalar(
-                        select(AgentRun.id)
-                        .where(AgentRun.status == "queued")
-                        .order_by(AgentRun.created_at)
-                        .limit(1)
-                    )
-                if run_id:
-                    await execute_run(app, run_id)
-                else:
-                    await asyncio.sleep(0.3)
-        finally:
-            await conn.execute(text("SELECT pg_advisory_unlock(8174205)"))
-            await conn.commit()
+from app.services.worker.chat_worker import chat_worker  # noqa: E402, F401

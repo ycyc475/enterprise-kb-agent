@@ -2,7 +2,7 @@ import hashlib
 import json
 from datetime import timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.errors import ApiError
@@ -265,6 +265,9 @@ async def submit(app, db, context, conversation_id, body):
     try:
         await db.flush()
         db.add(RunEvent(run_id=run.id, seq=1, event_type="queued", label="等待开始问答"))
+        await db.execute(
+            text("SELECT pg_notify('agent_run_wakeup', :payload)"), {"payload": str(run.id)}
+        )
         await db.commit()
     except IntegrityError:
         await db.rollback()

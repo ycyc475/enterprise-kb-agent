@@ -18,6 +18,9 @@ let expired: () => void = () => {};
 export function setToken(value: string) {
   token = value;
 }
+export function getToken(): string {
+  return token;
+}
 export function onExpired(callback: () => void) {
   expired = callback;
 }

@@ -349,3 +349,5 @@ class Execution:
                 raise StopRun("CANCELLED", "cancelled")
             if run.deadline_at <= now():
                 raise StopRun("DEADLINE", "timeout")
+            run.heartbeat_at = now()
+            await db.commit()
