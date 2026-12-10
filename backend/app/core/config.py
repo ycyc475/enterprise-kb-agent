@@ -35,12 +35,29 @@ class Settings(BaseSettings):
     jwt_audience: str = "enterprise-kb-web"
     dashscope_api_key: SecretStr = SecretStr("")
     dashscope_base_url: str = ""
-    chat_model: str = ""
+    chat_provider: str = "dashscope"
+    chat_model: str = "qwen3.7-flash"
+    router_provider: str = "dashscope"
+    router_model: str = "qwen3.7-flash"
+    review_provider: str = "dashscope"
+    review_model: str = "qwen3.7-flash"
+    summary_provider: str = "dashscope"
+    summary_model: str = "qwen3.7-flash"
+    local_llm_base_url: str = "http://host.docker.internal:11434/v1"
+    local_llm_api_key: SecretStr = SecretStr("local-dev")
+    rerank_enabled: bool = True
+    rerank_provider: str = "dashscope"
+    rerank_model: str = "gte-rerank-v2"
+    local_rerank_url: str = "http://host.docker.internal:8081/rerank"
     embedding_model: str = "text-embedding-v4"
     embedding_dimensions: int = 1024
     embedding_revision: str = "v1"
     storage_dir: Path = ROOT / "data/runtime/files"
     worker_enabled: bool = True
+    max_concurrent_runs: int = Field(default=4, ge=1, le=32)
+    run_heartbeat_seconds: float = Field(default=1.0, ge=0.1, le=10.0)
+    memory_summary_enabled: bool = True
+    memory_summary_trigger_turns: int = Field(default=6, ge=2, le=50)
     max_file_bytes: int = 10_000_000
     max_pdf_pages: int = 100
     max_extracted_chars: int = 100_000

@@ -44,11 +44,23 @@ class QwenProvider:
 
 
 async def reserve(
-    sessions, settings, model, payload, *, actor_id=None, run_id=None, operation="chat"
+    sessions,
+    settings,
+    model,
+    payload,
+    *,
+    actor_id=None,
+    run_id=None,
+    operation="chat",
+    provider: str | None = None,
 ):
-    if model not in RATES:
-        raise ApiError(503, "UNPRICED_MODEL", "请先为该对话模型配置已核对的价格")
-    input_rate, output_rate = RATES[model]
+    effective_provider = provider or getattr(settings, "chat_provider", "dashscope") or "dashscope"
+    if effective_provider == "local_openai":
+        input_rate, output_rate = Decimal("0"), Decimal("0")
+    else:
+        if model not in RATES:
+            raise ApiError(503, "UNPRICED_MODEL", "请先为该对话模型配置已核对的价格")
+        input_rate, output_rate = RATES[model]
     upper = len(json.dumps(payload, ensure_ascii=False, default=str).encode()) + 1024
     # Keep short-input pricing valid and leave space for final answers/tool schemas.
     if upper > 30_000:
@@ -69,10 +81,11 @@ async def reserve(
             status="reserved",
             estimated_cost=amount,
             price_snapshot={
+                "provider": effective_provider,
                 "input_cny_per_million": str(input_rate),
                 "output_cny_per_million": str(output_rate),
                 "thinking": False,
-                "region": "cn-beijing",
+                "region": "local" if effective_provider == "local_openai" else "cn-beijing",
                 "checked_on": "2026-11-04",
             },
         )
@@ -81,7 +94,7 @@ async def reserve(
         return row.id
 
 
-async def settle(sessions, record_id, message=None):
+async def settle(sessions, record_id, message=None, *, provider: str | None = None):
     async with sessions() as db:
         row = await db.get(UsageRecord, record_id)
         row.status = "failed_unknown"
@@ -96,11 +109,15 @@ async def settle(sessions, record_id, message=None):
                 and outputs >= 0
             ):
                 row.input_tokens, row.output_tokens, row.status = inputs, outputs, "estimated"
-                prices = row.price_snapshot
-                row.estimated_cost = (
-                    Decimal(inputs) * Decimal(prices["input_cny_per_million"])
-                    + Decimal(outputs) * Decimal(prices["output_cny_per_million"])
-                ) / 1_000_000
+                prices = row.price_snapshot or {}
+                effective_provider = provider or prices.get("provider", "dashscope")
+                if effective_provider == "local_openai":
+                    row.estimated_cost = Decimal("0")
+                else:
+                    row.estimated_cost = (
+                        Decimal(inputs) * Decimal(prices["input_cny_per_million"])
+                        + Decimal(outputs) * Decimal(prices["output_cny_per_million"])
+                    ) / 1_000_000
             row.provider_request_id = (
                 str(message.response_metadata.get("request_id", message.id or ""))[:128] or None
             )

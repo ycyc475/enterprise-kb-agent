@@ -24,9 +24,9 @@ from app.core.upload_limit import UploadLimit
 from app.models import User
 from app.services.auth import clear_cookie
 from app.services.chat_agent import chat_worker
-from app.services.chat_models import QwenProvider
 from app.services.documents import worker
 from app.services.embedding import Embedder
+from app.services.providers import create_chat_provider, create_rerank_provider
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="企业知识库 API", version="0.6.0", lifespan=lifespan)
     app.state.settings, app.state.sessions, app.state.engine = settings, sessions, engine
     app.state.embedder = Embedder(settings, sessions)
-    app.state.chat_provider = QwenProvider(settings)
+    app.state.chat_provider = create_chat_provider(settings)
+    app.state.rerank_provider = create_rerank_provider(settings, sessions)
     app.add_middleware(UploadLimit, max_bytes=settings.max_file_bytes + 65536)
     app.add_middleware(
         CORSMiddleware,
