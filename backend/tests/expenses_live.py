@@ -41,8 +41,8 @@ def test_real_citations_and_expense_confirmation(test_settings, records, db_engi
             trace = ToolTrace()
             provider_create = client.app.state.chat_provider.create
 
-            def traced_create(model):
-                value = provider_create(model)
+            def traced_create(model, **kwargs):
+                value = provider_create(model, **kwargs)
                 value.callbacks = [trace]
                 return value
 

@@ -1,5 +1,6 @@
 """Permission-bound rolling conversation summaries with strict version & profile invalidation."""
 
+import inspect
 import json
 import logging
 import uuid
@@ -173,10 +174,14 @@ async def refresh_summary(
             operation="memory_summary",
             provider=provider_name,
         )
-        if isinstance(provider, ChatProvider):
-            llm = provider.create(summary_model, provider=provider_name, timeout=15, max_tokens=512)
+        create_fn = provider.create
+        params = inspect.signature(create_fn).parameters
+        if "provider" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            llm = create_fn(summary_model, provider=provider_name, timeout=15, max_tokens=512)
         else:
-            llm = provider.create(summary_model)
+            llm = create_fn(summary_model)
         response = await llm.ainvoke(messages)
         await settle(app.state.sessions, record_id, response, provider=provider_name)
         text = str(getattr(response, "content", "") or "").strip()[:1200]

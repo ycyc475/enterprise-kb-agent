@@ -110,8 +110,8 @@ def live(test_settings):
             trace = ToolTrace()
             provider_create = client.app.state.chat_provider.create
 
-            def traced_create(model):
-                value = provider_create(model)
+            def traced_create(model, **kwargs):
+                value = provider_create(model, **kwargs)
                 value.callbacks = [trace]
                 return value
 

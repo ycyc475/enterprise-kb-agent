@@ -1,6 +1,7 @@
 """L2 lightweight structured intent classifier and multi-turn query rewriter."""
 
 import asyncio
+import inspect
 import json
 import logging
 
@@ -41,14 +42,18 @@ def _resolve_router_provider(app):
 
 
 def _create_router_model(provider, model_name: str, provider_name: str):
-    if isinstance(provider, ChatProvider):
-        return provider.create(
+    create_fn = provider.create
+    params = inspect.signature(create_fn).parameters
+    if "provider" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return create_fn(
             model_name,
             provider=provider_name,
             timeout=int(ROUTER_TIMEOUT_SECONDS),
             max_tokens=256,
         )
-    return provider.create(model_name)
+    return create_fn(model_name)
 
 
 def fallback_decision(question: str, l1_topics: tuple[str, ...] = ()) -> RouteDecision:
